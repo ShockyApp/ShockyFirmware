@@ -1,0 +1,61 @@
+# Push a tag like v0.1.11 (matching FW_VERSION in src/main.cpp) to build every chip, then:
+# - publish firmware.zip as a GitHub release
+# - add the build to the gh-pages branch as <version>/ and list it in versions.json (newest first).
+#   The ShockyHub flasher reads those from https://firmware.shocky.app/ (release assets have no CORS, Pages does).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Check the tag matches FW_VERSION
+        run: |
+          echo "VERSION=${VERSION#v}" >> $GITHUB_ENV
+          grep -q "#define FW_VERSION \"${VERSION#v}\"" src/main.cpp \
+            || { echo "::error::Tag $VERSION doesn't match FW_VERSION in src/main.cpp"; exit 1; }
+
+      - run: uvx platformio run
+
+      - name: Package
+        run: |
+          mkdir out
+          for env in .pio/build/*/; do
+            mkdir out/$(basename $env) && cp $env/bootloader.bin $env/partitions.bin $env/firmware.bin out/$(basename $env)/
+          done
+          cp ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin out/
+          jq --arg v "$VERSION" '.version = $v' manifest.json > out/manifest.json
+          (cd out && zip -r ../firmware.zip .)
+
+      - run: gh release create "v$VERSION" firmware.zip --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Publish to GitHub Pages
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          if git fetch --depth 1 origin gh-pages; then git worktree add site FETCH_HEAD; else git worktree add --orphan -b gh-pages site; fi
+          rm -rf "site/$VERSION" && cp -r out "site/$VERSION" && touch site/.nojekyll && echo firmware.shocky.app > site/CNAME
+          (cd site && ls -d */ | tr -d / | sort -Vr | jq -R . | jq -sc . > versions.json && cat versions.json)
+          # index.html: a plain list of every file, so the site root isn't a 404
+          (cd site && { echo '<!DOCTYPE html><meta charset="utf-8"><title>Shocky firmware</title><h1>Shocky firmware</h1><ul>'
+            find . -type f ! -path './.git' ! -name index.html ! -name .nojekyll ! -name CNAME | sed 's|^\./||' | sort -V               | sed 's|.*|<li><a href="&">&</a></li>|'
+            echo '</ul>'; } > index.html)
+          cd site && git add -A
+          git diff --cached --quiet || { git commit -m "Firmware $VERSION" && git push origin HEAD:gh-pages; }  # a rebuild can be byte-identical
